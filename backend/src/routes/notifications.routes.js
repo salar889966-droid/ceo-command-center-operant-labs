@@ -1,10 +1,11 @@
 import express from "express";
 import { getNotifications, markAsRead, markAllAsRead } from "../controllers/notifications.controller.js";
-import { protect } from "../middlewares/auth.middleware.js";
+import { protect, requireCEO } from "../middlewares/auth.middleware.js";
 
 const router = express.Router();
 
-router.use(protect);
+// Notifications currently form a single-CEO inbox; keep them inaccessible to non-CEO accounts.
+router.use(protect, requireCEO);
 
 router.get("/", getNotifications);
 router.patch("/read-all", markAllAsRead);
