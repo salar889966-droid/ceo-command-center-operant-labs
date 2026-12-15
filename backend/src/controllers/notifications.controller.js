@@ -7,7 +7,8 @@ export async function getNotifications(req, res, next) {
         const allNotifications = await db
             .select()
             .from(notifications)
-            .orderBy(desc(notifications.createdAt));
+            .orderBy(desc(notifications.createdAt))
+            .limit(200);
             
         res.json(allNotifications);
     } catch (err) {
