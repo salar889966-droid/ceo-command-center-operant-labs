@@ -1,57 +1,68 @@
-import { db } from '../db/db.js';
-import { meetings, notifications } from '../db/schema.js';
-import { gte, lt, and } from 'drizzle-orm';
+import { db } from "../db/db.js";
+import { meetings, notifications } from "../db/schema.js";
+import { gte, lt, and } from "drizzle-orm";
+import { z } from "zod";
+
+const meetingSchema = z.object({
+    meetingDateAndTime: z.string().datetime({ offset: true }),
+    meetingDescription: z.string().trim().min(1).max(2000),
+});
 
 export const addMeeting = async (req, res) => {
+    const parsed = meetingSchema.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ status: "error", message: "Invalid meeting payload", errors: parsed.error.issues });
+    }
+
     try {
-        const { meetingDateAndTime, meetingDescription } = req.body;
-        if (!meetingDateAndTime || !meetingDescription) {
-            return res.status(400).json({ status: "error", message: "Missing required fields" });
-        }
-        
-        const date = new Date(meetingDateAndTime);
-        if (isNaN(date.getTime())) {
-            return res.status(400).json({ status: "error", message: "Invalid date format" });
-        }
+        const date = new Date(parsed.data.meetingDateAndTime);
+        const newMeeting = await db.transaction(async (tx) => {
+            const [created] = await tx.insert(meetings).values({
+                meetingDateAndTime: date,
+                meetingDescription: parsed.data.meetingDescription,
+            }).returning();
 
-        const [newMeeting] = await db.insert(meetings).values({
-            meetingDateAndTime: date,
-            meetingDescription
-        }).returning();
+            const formattedDate = date.toLocaleString("en-GB", {
+                weekday: "short",
+                month: "short",
+                day: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+                timeZone: "UTC",
+            });
 
-        // Create a notification for the new meeting
-        const formattedDate = date.toLocaleString(undefined, { 
-            weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' 
+            await tx.insert(notifications).values({
+                message: `New meeting scheduled: ${parsed.data.meetingDescription} on ${formattedDate} UTC`,
+            });
+
+            return created;
         });
-        await db.insert(notifications).values({
-            message: `New meeting scheduled: ${meetingDescription} on ${formattedDate}`
-        });
 
-        res.status(201).json({ status: "success", data: newMeeting });
+        return res.status(201).json({ status: "success", data: newMeeting });
     } catch (error) {
         console.error("Error adding meeting:", error);
-        res.status(500).json({ status: "error", message: "Failed to add meeting" });
+        return res.status(500).json({ status: "error", message: "Failed to add meeting" });
     }
 };
 
 export const getTodaysMeetings = async (req, res) => {
     try {
         const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        
+        today.setUTCHours(0, 0, 0, 0);
+
         const tomorrow = new Date(today);
-        tomorrow.setDate(tomorrow.getDate() + 1);
+        tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
 
         const todaysMeetings = await db.select().from(meetings).where(
             and(
                 gte(meetings.meetingDateAndTime, today),
                 lt(meetings.meetingDateAndTime, tomorrow)
             )
-        ).orderBy(meetings.meetingDateAndTime);
+        ).orderBy(meetings.meetingDateAndTime).limit(100);
 
-        res.status(200).json(todaysMeetings);
+        return res.status(200).json(todaysMeetings);
     } catch (error) {
         console.error("Error fetching meetings:", error);
-        res.status(500).json({ status: "error", message: "Failed to fetch meetings" });
+        return res.status(500).json({ status: "error", message: "Failed to fetch meetings" });
     }
 };
