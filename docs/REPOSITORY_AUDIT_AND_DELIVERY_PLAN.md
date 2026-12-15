@@ -114,3 +114,34 @@ Working branch: `feat/ceo-command-center-backend-hardening`
 - Add integration tests for auth, database operations, and service ingestion endpoints.
 - Rotate the previously exposed service key in the live backend and n8n environment before activating workflows.
 - Configure and validate live DATABASE_URL, JWT_SECRET, SERVICE_API_KEY, CEO_BOOTSTRAP_KEY, FRONTEND_URL, and external service credentials in the hosting platform.
+
+## Implementation log — 2026-12-14
+
+Working branch: `feat/ceo-command-center-backend-hardening`
+
+### Additional changes delivered
+- Completed the previously truncated authentication controller, including exported `logout` and `getMe` handlers required by the router.
+- Fixed the first-time CEO bootstrap transaction to return the newly created user together with its token pair.
+- Kept refresh-token rotation atomic: token revocation and replacement issuance occur in one database transaction.
+- Applied CEO-only authorization to executive dashboard, approvals, meetings, and notification read/write endpoints.
+- Standardized API error responses to preserve safe 4xx status codes and map PostgreSQL unique conflicts to HTTP 409.
+- Added role-boundary tests for CEO, non-CEO, and machine identities.
+- Made the finance dashboard proxy report an explicit unavailable state when Billing integration credentials are absent and enforce an eight-second upstream timeout.
+- Updated dashboard data loading so a Billing outage does not block briefings, approvals, or meeting data.
+- Added a Railway monorepo deployment runbook documenting separate frontend and backend services and required environment variables.
+
+### Verification
+- Backend install, unit tests, and JavaScript syntax checks passed on commit `2e8119fe51d0ed575a931c3818fd1bdd97913ec4`.
+- CI for subsequent configuration, documentation, and integration changes is running/queued; the latest full frontend build has not yet been confirmed.
+
+### Current deployment state
+- Railway project `zesty-cooperation` contains one service connected to this repository's `main` branch.
+- That service has no root directory configured; its only recorded deployment failed because Railpack could not detect an app at the monorepo root.
+- The production environment currently reports no service variables, no database service, and no public domain.
+- No production database migration, live deployment, DNS change, n8n activation, or paid resource provisioning has been performed.
+
+### Remaining release blockers
+- Configure a PostgreSQL database and production secrets.
+- Configure separate Railway web and API services with root directories `/frontend` and `/backend`.
+- Complete a successful deployment and verify `/health`, `/ready`, CEO bootstrap, login, refresh, approvals, meetings, and notifications.
+- Supply/verify external Billing, CRM, HRMS, and n8n credentials and contracts before representing those integrations as live.
