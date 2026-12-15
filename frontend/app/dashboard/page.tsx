@@ -94,39 +94,48 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
+
     const fetchDashboardData = async () => {
-      try {
-        const statsRes = await api.get("/dashboard/stats");
-        setStats(statsRes.data);
+      const results = await Promise.allSettled([
+        api.get("/dashboard/stats"),
+        api.get("/dashboard/briefing"),
+        api.get("/approvals"),
+        api.get("/meetings/today"),
+      ]);
 
-        try {
-          const briefingRes = await api.get("/dashboard/briefing");
-          setBriefing(briefingRes.data);
-        } catch (bErr) {
-          console.error("Failed to fetch briefing", bErr);
-        }
+      if (!active) return;
 
-        try {
-          const approvalsRes = await api.get("/approvals");
-          setApprovals(approvalsRes.data);
-        } catch (aErr) {
-          console.error("Failed to fetch approvals", aErr);
-        }
+      const [statsResult, briefingResult, approvalsResult, meetingsResult] = results;
+      const failures: string[] = [];
 
-        try {
-          const meetingsRes = await api.get("/meetings/today");
-          setMeetings(meetingsRes.data);
-        } catch (mErr) {
-          console.error("Failed to fetch meetings", mErr);
-        }
-
-        setError(null);
-      } catch (error) {
-        console.error("Failed to fetch dashboard stats", error);
-        setError("Failed to load dashboard data. Ensure the billing platform backend is running.");
-      } finally {
-        setLoading(false);
+      if (statsResult.status === "fulfilled") {
+        setStats(statsResult.value.data);
+      } else {
+        console.error("Failed to fetch finance dashboard stats", statsResult.reason);
+        failures.push("Finance metrics are unavailable; check the Billing integration.");
       }
+
+      if (briefingResult.status === "fulfilled") {
+        setBriefing(briefingResult.value.data);
+      } else {
+        console.error("Failed to fetch executive briefing", briefingResult.reason);
+      }
+
+      if (approvalsResult.status === "fulfilled") {
+        setApprovals(approvalsResult.value.data);
+      } else {
+        console.error("Failed to fetch approvals", approvalsResult.reason);
+      }
+
+      if (meetingsResult.status === "fulfilled") {
+        setMeetings(meetingsResult.value.data);
+      } else {
+        console.error("Failed to fetch meetings", meetingsResult.reason);
+      }
+
+      setError(failures.length ? failures.join(" ") : null);
+      setLoading(false);
     };
 
     fetchDashboardData();
@@ -143,6 +152,7 @@ export default function DashboardPage() {
     window.addEventListener("focus", handleFocus);
 
     return () => {
+      active = false;
       clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("focus", handleFocus);
