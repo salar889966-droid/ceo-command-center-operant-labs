@@ -7,31 +7,45 @@ const BILLING_PLATFORM_URL = process.env.BILLING_PLATFORM_URL;
 const BILLING_JWT_SECRET = process.env.BILLING_JWT_SECRET;
 
 export async function getDashboardStats(req, res, next) {
+    if (!BILLING_PLATFORM_URL || !BILLING_JWT_SECRET) {
+        return res.status(503).json({
+            error: "Finance integration is not configured",
+            code: "BILLING_INTEGRATION_UNAVAILABLE",
+        });
+    }
+
     try {
-        // Create a temporary token that the billing platform will accept
         const proxyToken = jwt.sign(
             { sub: "ceo-proxy", role: "CEO" },
             BILLING_JWT_SECRET,
             { expiresIn: "1m" }
         );
 
-        const response = await fetch(`${BILLING_PLATFORM_URL}/api/dashboard/stats`, {
+        const response = await fetch(`${BILLING_PLATFORM_URL.replace(/\\/$/, "")}/api/dashboard/stats`, {
             method: "GET",
             headers: {
                 "Authorization": `Bearer ${proxyToken}`,
-                "Content-Type": "application/json"
-            }
+                "Accept": "application/json",
+            },
+            signal: AbortSignal.timeout(8000),
         });
 
         if (!response.ok) {
-            throw new Error(`Billing platform returned ${response.status}`);
+            console.error(`Billing platform returned HTTP ${response.status}`);
+            return res.status(502).json({
+                error: "Finance integration request failed",
+                code: "BILLING_UPSTREAM_ERROR",
+            });
         }
 
         const data = await response.json();
-        res.json(data);
+        return res.json(data);
     } catch (err) {
-        console.error("Dashboard Proxy Error:", err);
-        res.status(502).json({ error: "Failed to fetch stats from billing platform" });
+        console.error("Dashboard Proxy Error:", err.name === "TimeoutError" ? "Billing request timed out" : err.message);
+        return res.status(502).json({
+            error: "Failed to fetch finance metrics",
+            code: err.name === "TimeoutError" ? "BILLING_UPSTREAM_TIMEOUT" : "BILLING_UPSTREAM_ERROR",
+        });
     }
 }
 
