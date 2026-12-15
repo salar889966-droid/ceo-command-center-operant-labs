@@ -72,7 +72,7 @@ Do not run migrations against a production database until its existing tables an
 
 The initial account is created once through the registration page using the `CEO_BOOTSTRAP_KEY` configured in the API environment. The bootstrap endpoint refuses to create another account after the first user exists.
 
-After successful registration, remove or rotate the bootstrap secret according to the approved account recovery procedure. The database role for the initial account is `ceo`.
+After successful registration, keep the required environment variable configured and rotate it to a new independent random value if you want to retire the one-time setup key. The database role for the initial account is `ceo`; the endpoint refuses further registration once any user exists.
 
 ## Release and smoke-test sequence
 
