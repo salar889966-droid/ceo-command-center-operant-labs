@@ -21,7 +21,8 @@ export async function getDashboardStats(req, res, next) {
             { expiresIn: "1m" }
         );
 
-        const response = await fetch(`${BILLING_PLATFORM_URL.replace(/\\/$/, "")}/api/dashboard/stats`, {
+        const billingBaseUrl = BILLING_PLATFORM_URL.endsWith("/") ? BILLING_PLATFORM_URL.slice(0, -1) : BILLING_PLATFORM_URL;
+        const response = await fetch(`${billingBaseUrl}/api/dashboard/stats`, {
             method: "GET",
             headers: {
                 "Authorization": `Bearer ${proxyToken}`,
