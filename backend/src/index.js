@@ -23,7 +23,7 @@ const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:3000")
   .filter(Boolean);
 
 function validateEnvironment() {
-  const required = ["DATABASE_URL", "JWT_SECRET", "SERVICE_API_KEY", "FRONTEND_URL"];
+  const required = ["DATABASE_URL", "JWT_SECRET", "SERVICE_API_KEY", "CEO_BOOTSTRAP_KEY", "FRONTEND_URL"];
   const missing = required.filter((key) => !process.env[key]);
   if (missing.length) {
     throw new Error(`Missing required environment variables: ${missing.join(", ")}`);
