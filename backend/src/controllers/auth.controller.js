@@ -1,219 +1,231 @@
 import { z } from "zod";
 import argon2 from "argon2";
-import { eq, and, desc, gt } from "drizzle-orm";
-import { randomUUID } from "crypto";
+import { eq, and, gt, count, sql } from "drizzle-orm";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { db } from "../db/db.js";
 import { users, refreshTokens } from "../db/schema.js";
 import {
-    signAccessToken,
-    generateRefreshToken,
-    hashToken,
-    REFRESH_COOKIE_NAME,
-    REFRESH_COOKIE_OPTIONS,
+  signAccessToken,
+  generateRefreshToken,
+  hashToken,
+  REFRESH_COOKIE_NAME,
+  REFRESH_COOKIE_OPTIONS,
 } from "../auth/token.js";
 
 const credentialsSchema = z.object({
-    email: z.string().email(),
-    password: z.string().min(8),
+  email: z.string().trim().toLowerCase().email().max(254),
+  password: z.string().min(8).max(128),
 });
 
-const registerSchema = credentialsSchema;
+function matchesSecret(provided, configured) {
+  if (typeof provided !== "string" || typeof configured !== "string" || !configured) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(configured);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
-async function issueTokenPair(userId, meta = {}) {
-    const accessToken = signAccessToken({ sub: userId });
-    const { raw, hash, expiresAt } = generateRefreshToken();
-    const familyId = randomUUID();
+function setRefreshCookie(res, token) {
+  res.cookie(REFRESH_COOKIE_NAME, token, REFRESH_COOKIE_OPTIONS);
+}
 
-    await db.insert(refreshTokens).values({
-        userId,
-        tokenHash: hash,
-        familyId,
-        expiresAt,
-        ip: meta.ip,
-        userAgent: meta.userAgent,
-    });
+function clearRefreshCookie(res) {
+  const { maxAge: _maxAge, ...options } = REFRESH_COOKIE_OPTIONS;
+  res.clearCookie(REFRESH_COOKIE_NAME, options);
+}
 
-    return { accessToken, refreshToken: raw };
+async function issueTokenPairWithExecutor(executor, userId, role, meta = {}) {
+  const accessToken = signAccessToken({ sub: userId, role });
+  const { raw, hash, expiresAt } = generateRefreshToken();
+  const familyId = randomUUID();
+
+  await executor.insert(refreshTokens).values({
+    userId,
+    tokenHash: hash,
+    familyId,
+    expiresAt,
+    ip: meta.ip,
+    userAgent: meta.userAgent,
+  });
+
+  return { accessToken, refreshToken: raw };
+}
+
+async function issueTokenPair(userId, role, meta = {}) {
+  return issueTokenPairWithExecutor(db, userId, role, meta);
 }
 
 export async function register(req, res, next) {
-    try {
-        const { email, password } = registerSchema.parse(req.body);
+  try {
+    const { email, password } = credentialsSchema.parse(req.body);
 
-        const existing = await db.query.users.findFirst({
-            where: eq(users.email, email),
-        });
-        if (existing)
-            return res.status(409).json({ error: "Email already registered" });
-
-        const passwordHash = await argon2.hash(password, {
-            type: argon2.argon2id,
-        });
-        const [user] = await db
-            .insert(users)
-            .values({ email, passwordHash })
-            .returning();
-
-        const { accessToken, refreshToken } = await issueTokenPair(
-            user.id,
-        );
-        res.cookie(REFRESH_COOKIE_NAME, refreshToken, REFRESH_COOKIE_OPTIONS);
-        res.status(201).json({ 
-            accessToken,
-            user: { id: user.id, email: user.email }
-        });
-    } catch (err) {
-        next(err);
+    if (!matchesSecret(req.get("x-ceo-bootstrap-key"), process.env.CEO_BOOTSTRAP_KEY)) {
+      return res.status(403).json({ error: "CEO bootstrap credential is missing or invalid" });
     }
+
+    const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
+    const result = await db.transaction(async (tx) => {
+      // Serialize first-account bootstrap attempts across concurrent requests.
+      await tx.execute(sql`select pg_advisory_xact_lock(714203119)`);
+      const [userCount] = await tx.select({ value: count() }).from(users);
+
+      if (Number(userCount.value) > 0) {
+        const error = new Error("CEO bootstrap has already been completed");
+        error.status = 409;
+        throw error;
+      }
+
+      const [user] = await tx.insert(users)
+        .values({ email, passwordHash, role: "ceo" })
+        .returning({ id: users.id, email: users.email, role: users.role });
+
+      const tokens = await issueTokenPairWithExecutor(tx, user.id, user.role, {
+        ip: req.ip,
+        userAgent: req.get("user-agent"),
+      });
+
+      return { user, ...tokens };
+    });
+
+    setRefreshCookie(res, result.refreshToken);
+    return res.status(201).json({
+      accessToken: result.accessToken,
+      user: result.user,
+    });
+  } catch (error) {
+    return next(error);
+  }
 }
 
 export async function login(req, res, next) {
-    try {
-        const { email, password } = credentialsSchema.parse(req.body);
-        const user = await db.query.users.findFirst({
-            where: eq(users.email, email),
-        });
+  try {
+    const { email, password } = credentialsSchema.parse(req.body);
+    const user = await db.query.users.findFirst({
+      where: eq(users.email, email),
+      columns: { id: true, email: true, passwordHash: true, role: true },
+    });
 
-        // Compare against a dummy hash even when the user doesn't exist — keeps timing
-        // identical for "wrong email" vs "wrong password" so login can't be used to enumerate accounts.
-        const hashToCheck =
-            user?.passwordHash ??
-            "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$dGVzdA";
-        const valid = await argon2
-            .verify(hashToCheck, password)
-            .catch(() => false);
-        if (!user || !valid)
-            return res.status(401).json({ error: "Invalid email or password" });
+    // Verify against a fixed dummy hash for unknown accounts to reduce timing differences.
+    const dummyHash = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$dGVzdA";
+    const valid = await argon2.verify(user?.passwordHash ?? dummyHash, password).catch(() => false);
 
-        const { accessToken, refreshToken } = await issueTokenPair(
-            user.id,
-            {
-                ip: req.ip,
-                userAgent: req.get("user-agent"),
-            },
-        );
-        res.cookie(REFRESH_COOKIE_NAME, refreshToken, REFRESH_COOKIE_OPTIONS);
-        res.json({ 
-            accessToken,
-            user: { id: user.id, email: user.email }
-        });
-    } catch (err) {
-        next(err);
+    if (!user || !valid) {
+      return res.status(401).json({ error: "Invalid email or password" });
     }
+
+    const tokens = await issueTokenPair(user.id, user.role, {
+      ip: req.ip,
+      userAgent: req.get("user-agent"),
+    });
+
+    setRefreshCookie(res, tokens.refreshToken);
+    return res.json({
+      accessToken: tokens.accessToken,
+      user: { id: user.id, email: user.email, role: user.role },
+    });
+  } catch (error) {
+    return next(error);
+  }
 }
 
 export async function refresh(req, res, next) {
-    try {
-        const raw = req.cookies?.[REFRESH_COOKIE_NAME];
-        if (!raw) return res.status(401).json({ error: "No refresh token" });
+  try {
+    const raw = req.cookies?.[REFRESH_COOKIE_NAME];
+    if (!raw) return res.status(401).json({ error: "No refresh token" });
 
-        const tokenHash = hashToken(raw);
-        let existing = await db.query.refreshTokens.findFirst({
-            where: eq(refreshTokens.tokenHash, tokenHash),
-        });
+    const existing = await db.query.refreshTokens.findFirst({
+      where: eq(refreshTokens.tokenHash, hashToken(raw)),
+    });
 
-        if (!existing)
-            return res.status(401).json({ error: "Invalid refresh token" });
-        if (existing.expiresAt < new Date())
-            return res.status(401).json({ error: "Refresh token expired" });
-
-        // Rotation means two requests can legitimately present the same refresh
-        // token in quick succession: multiple open tabs share one cookie, and the
-        // frontend may fire several API calls around the moment the access token
-        // expires. The second one finds this token already `revoked`. Treat that
-        // as normal concurrency and adopt the family's current live token so the
-        // session keeps working — never log a user out just for this.
-        if (existing.revoked) {
-            const successor = await db.query.refreshTokens.findFirst({
-                where: and(
-                    eq(refreshTokens.familyId, existing.familyId),
-                    eq(refreshTokens.revoked, false),
-                    gt(refreshTokens.expiresAt, new Date()),
-                ),
-                orderBy: desc(refreshTokens.createdAt),
-            });
-
-            if (!successor) {
-                await db
-                    .update(refreshTokens)
-                    .set({ revoked: true })
-                    .where(eq(refreshTokens.familyId, existing.familyId));
-                return res
-                    .status(401)
-                    .json({
-                        error: "Refresh token reuse detected — session revoked, please log in again",
-                    });
-            }
-
-            existing = successor;
-        }
-
-        const user = await db.query.users.findFirst({
-            where: eq(users.id, existing.userId),
-        });
-        if (!user)
-            return res.status(401).json({ error: "User no longer exists" });
-
-        const accessToken = signAccessToken({ sub: user.id });
-        const { raw: newRaw, hash, expiresAt } = generateRefreshToken();
-
-        const [newToken] = await db
-            .insert(refreshTokens)
-            .values({
-                userId: user.id,
-                tokenHash: hash,
-                familyId: existing.familyId,
-                expiresAt,
-                ip: req.ip,
-                userAgent: req.get("user-agent"),
-            })
-            .returning();
-
-        await db
-            .update(refreshTokens)
-            .set({ revoked: true, replacedBy: newToken.id })
-            .where(eq(refreshTokens.id, existing.id));
-
-        res.cookie(REFRESH_COOKIE_NAME, newRaw, REFRESH_COOKIE_OPTIONS);
-        res.json({ accessToken });
-    } catch (err) {
-        next(err);
+    if (!existing || existing.expiresAt <= new Date() || existing.revoked) {
+      clearRefreshCookie(res);
+      return res.status(401).json({ error: "Invalid, expired, or already-used refresh token" });
     }
+
+    const result = await db.transaction(async (tx) => {
+      const [claimed] = await tx.update(refreshTokens)
+        .set({ revoked: true })
+        .where(and(
+          eq(refreshTokens.id, existing.id),
+          eq(refreshTokens.revoked, false),
+          gt(refreshTokens.expiresAt, new Date()),
+        ))
+        .returning({ id: refreshTokens.id });
+
+      if (!claimed) {
+        const error = new Error("Refresh token has already been used");
+        error.status = 401;
+        throw error;
+      }
+
+      const user = await tx.query.users.findFirst({
+        where: eq(users.id, existing.userId),
+        columns: { id: true, email: true, role: true },
+      });
+
+      if (!user) {
+        const error = new Error("User no longer exists");
+        error.status = 401;
+        throw error;
+      }
+
+      const accessToken = signAccessToken({ sub: user.id, role: user.role });
+      const replacement = generateRefreshToken();
+      const [newToken] = await tx.insert(refreshTokens).values({
+        userId: user.id,
+        tokenHash: replacement.hash,
+        familyId: existing.familyId,
+        expiresAt: replacement.expiresAt,
+        ip: req.ip,
+        userAgent: req.get("user-agent"),
+      }).returning({ id: refreshTokens.id });
+
+      await tx.update(refreshTokens)
+        .set({ replacedBy: newToken.id })
+        .where(eq(refreshTokens.id, existing.id));
+
+      return { accessToken, refreshToken: replacement.raw };
+    });
+
+    setRefreshCookie(res, result.refreshToken);
+    return res.json({ accessToken: result.accessToken });
+  } catch (error) {
+    if (error.status === 401) clearRefreshCookie(res);
+    return next(error);
+  }
 }
 
 export async function logout(req, res, next) {
-    try {
-        const raw = req.cookies?.[REFRESH_COOKIE_NAME];
-        if (raw) {
-            const tokenHash = hashToken(raw);
-            await db
-                .update(refreshTokens)
-                .set({ revoked: true })
-                .where(eq(refreshTokens.tokenHash, tokenHash));
-        }
-        res.clearCookie(REFRESH_COOKIE_NAME, {
-            httpOnly: REFRESH_COOKIE_OPTIONS.httpOnly,
-            secure: REFRESH_COOKIE_OPTIONS.secure,
-            sameSite: REFRESH_COOKIE_OPTIONS.sameSite,
-            path: REFRESH_COOKIE_OPTIONS.path,
-        });
-        res.status(204).send();
-    } catch (err) {
-        next(err);
+  try {
+    const raw = req.cookies?.[REFRESH_COOKIE_NAME];
+    if (raw) {
+      await db.update(refreshTokens)
+        .set({ revoked: true })
+        .where(and(
+          eq(refreshTokens.tokenHash, hashToken(raw)),
+          eq(refreshTokens.revoked, false),
+        ));
     }
+
+    clearRefreshCookie(res);
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return next(error);
+  }
 }
 
 export async function getMe(req, res, next) {
-    try {
-        const user = await db.query.users.findFirst({
-            where: eq(users.id, req.user.sub),
-            columns: { id: true, email: true, createdAt: true },
-        });
+  try {
+    const userId = req.user?.sub;
+    if (!userId) return res.status(401).json({ error: "Authentication required" });
 
-        if (!user) return res.status(404).json({ error: "User not found" });
+    const user = await db.query.users.findFirst({
+      where: eq(users.id, userId),
+      columns: { id: true, email: true, role: true, createdAt: true },
+    });
 
-        res.json(user);
-    } catch (err) {
-        next(err);
-    }
+    if (!user) return res.status(404).json({ error: "User not found" });
+    return res.json(user);
+  } catch (error) {
+    return next(error);
+  }
 }

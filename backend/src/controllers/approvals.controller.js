@@ -1,112 +1,125 @@
-import { db } from '../db/db.js';
-import { approvals } from '../db/schema.js';
-import { eq, desc, gte } from 'drizzle-orm';
+import { db } from "../db/db.js";
+import { approvals } from "../db/schema.js";
+import { eq, desc, gte, and } from "drizzle-orm";
+import { z } from "zod";
 
-// Add a new approval (receives all fields)
+const approvalSchema = z.object({
+  from: z.string().trim().min(1).max(320),
+  subject: z.string().trim().min(1).max(500),
+  body: z.string().trim().min(1).max(20000),
+  threadId: z.string().max(500).optional().nullable(),
+  messageId: z.string().max(500).optional().nullable(),
+});
+
 export const addApproval = async (req, res) => {
-  try {
-    const { from, subject, body, threadId, messageId } = req.body;
-    
-    if (!from || !subject || !body) {
-      return res.status(400).json({ error: 'Missing required fields: from, subject, body' });
-    }
+  const parsed = approvalSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid approval payload", details: parsed.error.issues });
+  }
 
+  try {
     const [newApproval] = await db.insert(approvals).values({
-      from,
-      subject,
-      body,
-      threadId,
-      messageId,
-      status: 'pending' // default
+      ...parsed.data,
+      status: "pending",
     }).returning();
 
-    res.status(201).json(newApproval);
+    return res.status(201).json(newApproval);
   } catch (error) {
-    console.error('Error adding approval:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error("Error adding approval:", error);
+    return res.status(500).json({ error: "Internal server error" });
   }
 };
 
-// Get today's approvals
 export const getTodayApprovals = async (req, res) => {
   try {
     const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    today.setUTCHours(0, 0, 0, 0);
 
     const todaysApprovals = await db
       .select()
       .from(approvals)
       .where(gte(approvals.createdAt, today))
-      .orderBy(desc(approvals.createdAt));
+      .orderBy(desc(approvals.createdAt))
+      .limit(100);
 
-    res.status(200).json(todaysApprovals);
+    return res.status(200).json(todaysApprovals);
   } catch (error) {
-    console.error('Error fetching approvals:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error("Error fetching approvals:", error);
+    return res.status(500).json({ error: "Internal server error" });
   }
 };
 
-// Get all approvals (full history)
 export const getAllApprovals = async (req, res) => {
   try {
     const allApprovals = await db
       .select()
       .from(approvals)
-      .orderBy(desc(approvals.createdAt));
+      .orderBy(desc(approvals.createdAt))
+      .limit(200);
 
-    res.status(200).json(allApprovals);
+    return res.status(200).json(allApprovals);
   } catch (error) {
-    console.error('Error fetching all approvals:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error("Error fetching all approvals:", error);
+    return res.status(500).json({ error: "Internal server error" });
   }
 };
 
-
 const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL;
 
-// Update approval status — saves to DB, then notifies n8n
 export const updateApprovalStatus = async (req, res) => {
+  const statusSchema = z.object({
+    status: z.enum(["approved", "rejected"]),
+  });
+  const parsed = statusSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Status must be approved or rejected" });
+  }
+
   try {
     const { id } = req.params;
-    const { status } = req.body;
-
-    if (!['approved', 'rejected', 'pending'].includes(status)) {
-      return res.status(400).json({ error: 'Invalid status' });
-    }
-
     const [updatedApproval] = await db
       .update(approvals)
-      .set({ status })
-      .where(eq(approvals.id, id))
+      .set({ status: parsed.data.status })
+      .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
       .returning();
 
     if (!updatedApproval) {
-      return res.status(404).json({ error: 'Approval not found' });
-    }
-
-    // Notify n8n workflow with the decision details
-    try {
-      const webhookRes = await fetch(N8N_WEBHOOK_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          status: updatedApproval.status,
-          threadId: updatedApproval.threadId,
-          messageId: updatedApproval.messageId,
-        }),
+      const [existing] = await db.select({ id: approvals.id })
+        .from(approvals)
+        .where(eq(approvals.id, id))
+        .limit(1);
+      return res.status(existing ? 409 : 404).json({
+        error: existing ? "Approval has already been resolved" : "Approval not found",
       });
-
-      if (!webhookRes.ok) {
-        console.error(`n8n webhook responded with ${webhookRes.status}:`, await webhookRes.text());
-      }
-    } catch (webhookErr) {
-      // Don't fail the request if the webhook is unreachable
-      console.error('Failed to reach n8n webhook:', webhookErr.message);
     }
 
-    res.status(200).json(updatedApproval);
+    if (N8N_WEBHOOK_URL) {
+      try {
+        const webhookResponse = await fetch(N8N_WEBHOOK_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            approvalId: updatedApproval.id,
+            status: updatedApproval.status,
+            threadId: updatedApproval.threadId,
+            messageId: updatedApproval.messageId,
+            actorId: req.user?.sub,
+            decidedAt: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+
+        if (!webhookResponse.ok) {
+          console.error(`n8n approval callback returned HTTP ${webhookResponse.status}`);
+        }
+      } catch (webhookError) {
+        console.error("Failed to reach n8n approval callback:", webhookError.name === "TimeoutError" ? "request timed out" : webhookError.message);
+      }
+    }
+
+    return res.status(200).json(updatedApproval);
   } catch (error) {
-    console.error('Error updating approval status:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error("Error updating approval status:", error);
+    return res.status(500).json({ error: "Internal server error" });
   }
 };

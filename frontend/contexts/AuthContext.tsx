@@ -7,6 +7,7 @@ import api from "../lib/api";
 type User = {
   id: string;
   email: string;
+  role?: string;
 };
 
 type AuthContextType = {
@@ -17,6 +18,7 @@ type AuthContextType = {
 };
 
 const PUBLIC_PATHS = ["/", "/login", "/register"];
+let sessionRefreshPromise: Promise<string> | null = null;
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
@@ -27,30 +29,45 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const pathname = usePathname();
 
   useEffect(() => {
+    let active = true;
+
     async function checkAuth() {
       try {
-        const token = localStorage.getItem("token");
-        if (token) {
-          const { data } = await api.get("/auth/me");
-          setUser(data);
-          if (pathname === "/") {
-            router.push("/dashboard");
-          }
-        } else {
-          if (!PUBLIC_PATHS.includes(pathname)) {
-            router.push("/login");
-          }
+        let token = localStorage.getItem("token");
+
+        // Restore a session from the HttpOnly refresh cookie after a hard reload
+        // or when the short-lived access token is no longer present in storage.
+        if (!token) {
+          sessionRefreshPromise ??= api.post("/auth/refresh")
+            .then(({ data }) => data.accessToken as string)
+            .finally(() => { sessionRefreshPromise = null; });
+          token = await sessionRefreshPromise;
+          if (token) localStorage.setItem("token", token);
+        }
+
+        const { data } = await api.get("/auth/me");
+        if (!active) return;
+
+        setUser(data);
+        if (PUBLIC_PATHS.includes(pathname)) {
+          router.replace("/dashboard");
         }
       } catch {
+        if (!active) return;
         localStorage.removeItem("token");
+        setUser(null);
         if (!PUBLIC_PATHS.includes(pathname)) {
-          router.push("/login");
+          router.replace("/login");
         }
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     }
+
     checkAuth();
+    return () => {
+      active = false;
+    };
   }, [pathname, router]);
 
   const login = (token: string, user: User) => {
@@ -67,7 +84,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       localStorage.removeItem("token");
       setUser(null);
-      router.push("/login");
+      router.replace("/login");
     }
   };
 
