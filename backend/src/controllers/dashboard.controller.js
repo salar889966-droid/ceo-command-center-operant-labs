@@ -1,4 +1,5 @@
 import jwt from "jsonwebtoken";
+import { z } from "zod";
 import { db } from "../db/db.js";
 import { briefings, notifications } from "../db/schema.js";
 import { desc, and, gte, lt } from "drizzle-orm";
@@ -82,25 +83,33 @@ export async function getLatestBriefing(req, res, next) {
 }
 
 export async function addBriefing(req, res, next) {
+    const payloadSchema = z.object({
+        briefing: z.string().trim().min(1).max(20000),
+        notifications: z.array(z.string().trim().min(1).max(500)).max(50).optional().default([]),
+    });
+    const parsed = payloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid briefing payload", details: parsed.error.issues });
+    }
+
     try {
-        const { briefing, notifications: notificationsArr } = req.body;
-        if (!briefing) {
-            return res.status(400).json({ error: "Briefing text is required" });
-        }
+        const newBriefing = await db.transaction(async (tx) => {
+            const [created] = await tx.insert(briefings)
+                .values({ briefing: parsed.data.briefing })
+                .returning();
 
-        const newBriefing = await db
-            .insert(briefings)
-            .values({ briefing })
-            .returning();
+            if (parsed.data.notifications.length > 0) {
+                await tx.insert(notifications).values(
+                    parsed.data.notifications.map((message) => ({ message }))
+                );
+            }
 
-        if (notificationsArr && Array.isArray(notificationsArr) && notificationsArr.length > 0) {
-            const notificationValues = notificationsArr.map(msg => ({ message: msg }));
-            await db.insert(notifications).values(notificationValues);
-        }
+            return created;
+        });
 
-        res.status(201).json(newBriefing[0]);
+        return res.status(201).json(newBriefing);
     } catch (err) {
         console.error("Add Briefing Error:", err);
-        res.status(500).json({ error: "Failed to add briefing" });
+        return res.status(500).json({ error: "Failed to add briefing" });
     }
 }
