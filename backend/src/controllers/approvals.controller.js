@@ -84,10 +84,10 @@ export const updateApprovalStatus = async (req, res) => {
       .returning();
 
     if (!updatedApproval) {
-      const existing = await db.query.approvals.findFirst({
-        where: eq(approvals.id, id),
-        columns: { id: true },
-      });
+      const [existing] = await db.select({ id: approvals.id })
+        .from(approvals)
+        .where(eq(approvals.id, id))
+        .limit(1);
       return res.status(existing ? 409 : 404).json({
         error: existing ? "Approval has already been resolved" : "Approval not found",
       });
